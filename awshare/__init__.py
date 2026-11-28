@@ -76,10 +76,34 @@ from .dedupe import (
     snapshot_tree,
 )
 from .remote_store import RemoteObjectStore
+from .encrypted import (
+    DEFAULT_VAULT_URL,
+    MAGIC as ENCRYPTED_MAGIC,
+    DecryptedArtifact,
+    EncryptedEnvelope,
+    decrypt_artifact,
+    encrypt_artifact,
+    publish_governed_encrypted,
+    record_awdit_receipt,
+    restore_from_encrypted,
+    snapshot_and_publish_encrypted,
+    upload_encrypted,
+)
 
 __version__ = "0.2.3"
 
 __all__ = [
+    "DEFAULT_VAULT_URL",
+    "ENCRYPTED_MAGIC",
+    "DecryptedArtifact",
+    "EncryptedEnvelope",
+    "decrypt_artifact",
+    "encrypt_artifact",
+    "publish_governed_encrypted",
+    "record_awdit_receipt",
+    "restore_from_encrypted",
+    "snapshot_and_publish_encrypted",
+    "upload_encrypted",
     "CHUNK_MANIFEST_SUFFIX",
     "CHUNK_MANIFEST_VERSION",
     "ChunkManifest",
