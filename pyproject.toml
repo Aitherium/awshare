@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "awshare"
-version = "0.2.3"
+version = "1.0.0"
 description = "Publish an artifact and fetch it back verified — content-addressed bundles with verification on retrieval, atomic writes and containment of attacker-controlled member names."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,7 +20,8 @@ dependencies = []
 # "who published them". `publish --seal` and verifying a sealed bundle need it,
 # and both REFUSE rather than silently downgrading when it is absent.
 seal = ["awseal>=0.1.0"]
-dev = ["pytest>=7.0"]
+encrypted = ["cryptography>=41.0"]
+dev = ["pytest>=7.0", "cryptography>=41.0"]
 
 [project.scripts]
 awshare = "awshare.cli:main"

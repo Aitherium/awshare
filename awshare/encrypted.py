@@ -25,14 +25,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
 from .store import ShareError, VerificationFailedError
 
 MAGIC = b"AWENC1"
 NONCE_LEN = 12
 KEY_LEN = 32
 DEFAULT_VAULT_URL = "https://artifact.aitherium.com"
+
+
+def _require_aesgcm():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as exc:
+        raise ShareError(
+            "encrypted artifacts require the `cryptography` package "
+            "(install with `pip install 'awshare[encrypted]'`)"
+        ) from exc
+    return AESGCM
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -124,8 +133,9 @@ def encrypt_artifact(
         "payload_b64": base64.b64encode(raw).decode("ascii"),
     }
     inner_bytes = json.dumps(inner, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    aesgcm_cls = _require_aesgcm()
     nonce = os.urandom(NONCE_LEN)
-    ct = AESGCM(key_bytes).encrypt(nonce, inner_bytes, MAGIC)
+    ct = aesgcm_cls(key_bytes).encrypt(nonce, inner_bytes, MAGIC)
     wire = MAGIC + nonce + ct
     artifact_id = hashlib.sha256(wire).hexdigest()
     return EncryptedEnvelope(
@@ -156,10 +166,13 @@ def decrypt_artifact(
         raise VerificationFailedError("invalid decryption key length")
     nonce = ciphertext[len(MAGIC) : len(MAGIC) + NONCE_LEN]
     body = ciphertext[len(MAGIC) + NONCE_LEN :]
+    aesgcm_cls = _require_aesgcm()
     try:
-        inner_bytes = AESGCM(key_bytes).decrypt(nonce, body, MAGIC)
+        inner_bytes = aesgcm_cls(key_bytes).decrypt(nonce, body, MAGIC)
     except Exception as exc:
-        raise VerificationFailedError("AES-256-GCM decryption failed (wrong key or tampered ciphertext)") from exc
+        raise VerificationFailedError(
+            "AES-256-GCM decryption failed (wrong key or tampered ciphertext)"
+        ) from exc
 
     doc = json.loads(inner_bytes.decode("utf-8"))
     raw = base64.b64decode(doc["payload_b64"])
@@ -309,7 +322,9 @@ def snapshot_and_publish_encrypted(
     try:
         import awrecover
     except ImportError as exc:
-        raise ShareError("awrecover package is required for snapshot_and_publish_encrypted") from exc
+        raise ShareError(
+            "awrecover package is required for snapshot_and_publish_encrypted"
+        ) from exc
 
     src = Path(source_dir)
     snaps = Path(snap_dir)
@@ -439,6 +454,8 @@ def upload_encrypted(
         "ciphertext_bytes": len(envelope.ciphertext),
         "sealed": envelope.sealed,
         "share_url": envelope.share_url(vault_url),
-        "blob_url": f"{vault_url.rstrip('/')}/blobs/{envelope.artifact_id[:2]}/{envelope.artifact_id}.enc",
+        "blob_url": (
+            f"{vault_url.rstrip('/')}/blobs/{envelope.artifact_id[:2]}/{envelope.artifact_id}.enc"
+        ),
         "remote": body,
     }

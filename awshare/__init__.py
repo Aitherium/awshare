@@ -90,7 +90,7 @@ from .encrypted import (
     upload_encrypted,
 )
 
-__version__ = "0.2.3"
+__version__ = "1.0.0"
 
 __all__ = [
     "DEFAULT_VAULT_URL",
