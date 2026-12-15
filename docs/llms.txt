@@ -24,6 +24,7 @@ Publish one file and fetch it on another machine with verification on.
 - [awrecover](https://aitherium.github.io/awrecover/) — Labelled snapshots with an all-or-nothing restore.
 - [awclassify](https://aitherium.github.io/awclassify/) — Classify any document -- what it is, who may read it, who it is for, what it is about.
 - [awrtifact](https://aitherium.github.io/awrtifact/) — Deliberately chunk artifacts into GitHub release assets — the productized aitherkvcache mirror lane.
+- [awspace](https://aitherium.github.io/awspace/) — Turn any README.md or Space template into a GitHub Pages site and AitherSpaces org/profile card.
 
 ## Where it lives
 
