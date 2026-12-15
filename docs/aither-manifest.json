@@ -11,17 +11,18 @@
     "awseal",
     "awrecover",
     "awclassify",
-    "awrtifact"
+    "awrtifact",
+    "awspace"
   ],
   "includes": [],
   "metrics": {
     "files": {
-      "value": 32,
-      "as_of": "2026-11-23T17:09:40Z"
+      "value": 34,
+      "as_of": "2026-12-08T05:30:22-08:00"
     },
     "tests": {
-      "value": 4,
-      "as_of": "2026-11-23T17:09:40Z"
+      "value": 5,
+      "as_of": "2026-12-08T05:30:22-08:00"
     }
   }
 }
