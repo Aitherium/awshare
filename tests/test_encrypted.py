@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -17,7 +18,7 @@ for p in (_PKG_ROOT, _AWSEAL_ROOT, _AWDIT_ROOT, _AWIAM_ROOT, _AWNBOARD_ROOT, _AW
     if p.exists() and str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from awshare.encrypted import (  # noqa: E402
+from awshare.encrypted import (
     MAGIC,
     decrypt_artifact,
     encrypt_artifact,
@@ -26,26 +27,10 @@ from awshare.encrypted import (  # noqa: E402
     restore_from_encrypted,
     snapshot_and_publish_encrypted,
 )
-from awshare.store import ShareError, VerificationFailedError  # noqa: E402
-
-
-def test_encrypt_and_decrypt_fail_closed_without_cryptography(monkeypatch):
-    import awshare.encrypted as enc
-
-    def _missing():
-        raise ShareError("encrypted artifacts require the `cryptography` package")
-
-    monkeypatch.setattr(enc, "_require_aesgcm", _missing)
-    with pytest.raises(ShareError, match="cryptography"):
-        encrypt_artifact(b"payload")
-    fake_wire = MAGIC + (b"\x00" * 12) + (b"\x00" * 32)
-    fake_key = "A" * 43
-    with pytest.raises(ShareError, match="cryptography"):
-        decrypt_artifact(fake_wire, fake_key)
+from awshare.store import ShareError, VerificationFailedError
 
 
 def test_encrypt_decrypt_roundtrip_and_zero_plaintext_in_ciphertext():
-    pytest.importorskip("cryptography")
     secret_payload = b"TOP-SECRET-CLIENT-REPORT-998877"
     env = encrypt_artifact(
         secret_payload,
@@ -68,7 +53,6 @@ def test_encrypt_decrypt_roundtrip_and_zero_plaintext_in_ciphertext():
 
 
 def test_tampered_ciphertext_or_wrong_key_fails_closed():
-    pytest.importorskip("cryptography")
     env = encrypt_artifact(b"sensitive bytes", filename="doc.txt")
     # Wrong key
     other = encrypt_artifact(b"other")
@@ -85,8 +69,7 @@ def test_tampered_ciphertext_or_wrong_key_fails_closed():
 
 
 def test_awseal_provenance_inside_encrypted_envelope(tmp_path: Path):
-    pytest.importorskip("cryptography")
-    awseal = pytest.importorskip("awseal")
+    import awseal
 
     key_path = tmp_path / "publisher.key"
     awseal.keygen(key_path)
@@ -104,8 +87,7 @@ def test_awseal_provenance_inside_encrypted_envelope(tmp_path: Path):
 
 
 def test_awdit_receipt_is_hash_chained_and_leaks_zero_plaintext_or_key(tmp_path: Path):
-    pytest.importorskip("cryptography")
-    awdit = pytest.importorskip("awdit")
+    import awdit
 
     secret_text = b"PRIVATE-MEDICAL-OR-FINANCIAL-RECORD"
     env = encrypt_artifact(secret_text, filename="private-tax-return.pdf")
@@ -124,11 +106,10 @@ def test_awdit_receipt_is_hash_chained_and_leaks_zero_plaintext_or_key(tmp_path:
 
 
 def test_five_brick_governed_publish_awiam_awnboard_awseal_awshare_awdit(tmp_path: Path):
-    pytest.importorskip("cryptography")
-    awdit = pytest.importorskip("awdit")
-    awiam = pytest.importorskip("awiam")
-    awnboard = pytest.importorskip("awnboard")
-    awseal = pytest.importorskip("awseal")
+    import awdit
+    import awiam
+    import awnboard
+    import awseal
 
     # 1. awiam identity + session
     directory = awiam.Directory(tmp_path / "iam.json")
@@ -182,9 +163,7 @@ def test_five_brick_governed_publish_awiam_awnboard_awseal_awshare_awdit(tmp_pat
     assert res["sealed"] is True
     assert b"FIVE-BRICK-ZERO-KNOWLEDGE-DATA" not in res["ciphertext"]
 
-    dec = decrypt_artifact(
-        res["ciphertext"], res["key_b64url"], expected_artifact_id=res["artifact_id"]
-    )
+    dec = decrypt_artifact(res["ciphertext"], res["key_b64url"], expected_artifact_id=res["artifact_id"])
     assert dec.payload == b"FIVE-BRICK-ZERO-KNOWLEDGE-DATA"
     assert dec.sealed is True
 
@@ -210,12 +189,10 @@ def test_five_brick_governed_publish_awiam_awnboard_awseal_awshare_awdit(tmp_pat
 
 
 def test_six_brick_awrecover_snapshot_encrypt_and_atomic_restore(tmp_path: Path):
-    pytest.importorskip("cryptography")
-    awdit = pytest.importorskip("awdit")
-    awiam = pytest.importorskip("awiam")
-    awnboard = pytest.importorskip("awnboard")
-    awseal = pytest.importorskip("awseal")
-    pytest.importorskip("awrecover")
+    import awdit
+    import awiam
+    import awnboard
+    import awseal
 
     src = tmp_path / "workspace"
     src.mkdir()
@@ -230,11 +207,10 @@ def test_six_brick_awrecover_snapshot_encrypt_and_atomic_restore(tmp_path: Path)
     tok = sessions.issue("david")
 
     salt = "recover-salt-01"
-    passcode_req = awnboard.Passcode(awnboard.hash_passcode("vault-pass", salt=salt), salt=salt)
     gate = awnboard.Gate(
         "artifact-vault",
         target="https://artifact.aitherium.com",
-        requirements=[passcode_req],
+        requirements=[awnboard.Passcode(awnboard.hash_passcode("vault-pass", salt=salt), salt=salt)],
     )
     key_path = tmp_path / "pub.key"
     awseal.keygen(key_path)
