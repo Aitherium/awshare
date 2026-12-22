@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Publish an artifact and fetch it back verified — content-addressed bundles with verification on retrieval, atomic writes and containment of attacker-controlled member names."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = { text = "LicenseRef-MITNC-1.0" }
 # No runtime dependencies. Everything here is stdlib (hashlib, tarfile, json),
 # and that is deliberate: this is the package a stranger runs BEFORE they trust
 # anything, so its own supply chain is the one place an extra dependency buys
