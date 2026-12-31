@@ -225,21 +225,39 @@ class ObjectStore:
         return digest, True
 
     def materialize(self, digest: str, dst: Path, *, link: bool = False) -> None:
-        """Put the object's bytes at `dst`, verified. `link=True` hard-links it
-        (read-only trees only — see the module docstring)."""
+        """Put the object's bytes at `dst`, verified and atomically. `link=True`
+        hard-links it (read-only trees only — see the module docstring)."""
         src = self.path(digest)
         if not src.is_file():
             raise ShareError(f"object {digest[:16]}… is missing from {self.objects}")
         if digest_file(src) != digest:
             raise VerificationFailedError(f"object {digest[:16]}… is corrupt in the store")
+        dst = Path(dst)
         dst.parent.mkdir(parents=True, exist_ok=True)
         if link:
+            tmp_link = dst.parent / f".awshare-link-{os.getpid()}-{dst.name}"
             try:
-                os.link(src, dst)
+                tmp_link.unlink(missing_ok=True)
+                os.link(src, tmp_link)
+                os.replace(tmp_link, dst)
                 return
             except OSError:  # different device or no link support: copy it instead
+                tmp_link.unlink(missing_ok=True)
                 link = False
-        _copy(str(src), str(dst))
+        fd, tmp = tempfile.mkstemp(dir=str(dst.parent), prefix=".awshare-mat-")
+        try:
+            with os.fdopen(fd, "wb") as fout, open(src, "rb") as fin:
+                while True:
+                    b = fin.read(_BUF)
+                    if not b:
+                        break
+                    fout.write(b)
+                fout.flush()
+                os.fsync(fout.fileno())
+            os.replace(tmp, dst)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
 
 def snapshot_tree(src: Path, store: Path, name: str, *,
@@ -323,10 +341,12 @@ def restore_tree(manifest: Dict[str, object], store: Path, dest: Path, *,
     """
     os_ = object_store if object_store is not None else ObjectStore(store)
     dest = Path(dest)
+    items = sorted(dict(manifest.get("files") or {}).items())
+    # Pre-validate every member path before writing anything to `dest`.
+    targets = [(safe_member_path(dest, rel), ent) for rel, ent in items]
     dest.mkdir(parents=True, exist_ok=True)
     n = modes_kept = 0
-    for rel, ent in sorted(dict(manifest.get("files") or {}).items()):
-        target = safe_member_path(dest, rel)
+    for target, ent in targets:
         os_.materialize(str(ent["sha256"]), target, link=link)
         try:
             # Permission bits only: a manifest is data, and setuid/setgid/sticky

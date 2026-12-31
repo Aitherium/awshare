@@ -28,8 +28,13 @@ was to remove exactly that.
 
 from __future__ import annotations
 
+import contextlib
+import gzip
 import json
+import os
+import shutil
 import tarfile
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,6 +56,15 @@ ARCHIVE_SUFFIX = ".tar.gz"
 #: override. A 1 KB archive that expands to 100 GB is a zip bomb, and "the
 #: download was small" is exactly why nobody notices until the disk is full.
 DEFAULT_MAX_EXPANDED = 32 * 1024 * 1024 * 1024
+
+
+def _check_label(label: str) -> str:
+    if (not label or "/" in label or "\\" in label or "\x00" in label
+            or label in (".", "..") or label.startswith(".")):
+        raise ShareError(
+            f"refusing bundle name {label!r}: it becomes a filename, so a "
+            f"separator, NUL byte, or leading dot could escape out_dir")
+    return label
 
 
 @dataclass
@@ -78,7 +92,7 @@ def publish(root: Path, out_dir: Path, *, name: Optional[str] = None,
     """Bundle `root` into `out_dir`. Returns the manifest that was written."""
     if not root.is_dir():
         raise ShareError(f"{root} is not a directory")
-    label = name or root.name
+    label = _check_label(name or root.name)
 
     if seal:
         # Seal BEFORE archiving so the seal is inside the artifact. Sealing the
@@ -99,8 +113,8 @@ def publish(root: Path, out_dir: Path, *, name: Optional[str] = None,
     archive = out_dir / f"{label}{ARCHIVE_SUFFIX}"
 
     files: List[str] = []
-    # `filter` normalises ownership and timestamps. Without it the archive
-    # carries the publisher's uid/gid and mtimes, which makes two builds of
+    # `filter` normalises ownership and timestamps, and GzipFile(mtime=0)
+    # normalises the gzip header timestamp. Without both, two builds of
     # identical content produce different bytes — and a content-addressed store
     # then treats them as different artifacts.
     def _norm(ti: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -109,18 +123,28 @@ def publish(root: Path, out_dir: Path, *, name: Optional[str] = None,
         ti.mtime = 0
         return ti
 
-    with tarfile.open(archive, "w:gz") as tf:
-        for p in sorted(root.rglob("*"), key=lambda x: x.relative_to(root).as_posix()):
-            if not p.is_file():
-                continue
-            rel = p.relative_to(root).as_posix()
-            files.append(rel)
-            tf.add(p, arcname=rel, filter=_norm)
-    if not files:
-        archive.unlink(missing_ok=True)
-        raise ShareError(f"{root} contains no files — refusing to publish an "
-                         f"empty bundle, which fetches and verifies perfectly "
-                         f"while containing nothing")
+    fd, tmp_archive = tempfile.mkstemp(dir=str(out_dir), prefix=f".{label}-")
+    try:
+        with os.fdopen(fd, "wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+                with tarfile.open(fileobj=gz_fh, mode="w") as tf:
+                    for p in sorted(root.rglob("*"), key=lambda x: x.relative_to(root).as_posix()):
+                        if p.is_symlink() or not p.is_file():
+                            continue
+                        rel = p.relative_to(root).as_posix()
+                        files.append(rel)
+                        tf.add(p, arcname=rel, filter=_norm)
+            raw_fh.flush()
+            os.fsync(raw_fh.fileno())
+        if not files:
+            raise ShareError(f"{root} contains no files — refusing to publish an "
+                             f"empty bundle, which fetches and verifies perfectly "
+                             f"while containing nothing")
+        os.replace(tmp_archive, archive)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_archive)
+        raise
 
     manifest = Manifest(
         version=MANIFEST_VERSION, name=label, digest=digest_file(archive),
@@ -150,6 +174,7 @@ def load_manifest(path: Path) -> Manifest:
             raise ShareError(f"{path} is missing required field {req!r}")
     if not d["files"]:
         raise ShareError(f"{path} lists no files — refusing")
+    _check_label(str(d["name"]))
     return Manifest(version=d["version"], name=d["name"], digest=d["digest"],
                     size=int(d["size"]), files=list(d["files"]),
                     created=d["created"], sealed=bool(d.get("sealed")),
@@ -163,8 +188,9 @@ def fetch(manifest_path: Path, dest: Path, *,
     """Fetch and unpack a bundle, verifying before anything is written.
 
     Order is the whole design: digest first, expansion budget second, member
-    paths third, and only then any bytes on disk. Each check exists because the
-    one before it cannot see the next failure.
+    paths and manifest agreement third, seal verification fourth, and only
+    then any bytes on disk in `dest`. Each check exists because the one before
+    it cannot see the next failure.
     """
     manifest = load_manifest(manifest_path)
     archive = archive_path or manifest_path.with_name(
@@ -179,11 +205,23 @@ def fetch(manifest_path: Path, dest: Path, *,
             f"is {got[:16]}…. Refusing to unpack — this is the check, and "
             f"unpacking first to 'see what is in there' defeats it")
 
-    dest.mkdir(parents=True, exist_ok=True)
-    written: List[str] = []
+    need_seal = manifest.sealed or expect_key is not None
+    awseal_mod = None
+    if need_seal:
+        try:
+            import awseal as awseal_mod
+        except ImportError as exc:
+            raise ShareError(
+                "this bundle is sealed but `awseal` is not installed, so its "
+                "provenance cannot be checked. Reporting it as fetched-and-fine "
+                "would discard the property it was published with"
+            ) from exc
+
     with tarfile.open(archive, "r:gz") as tf:
-        total = 0
         members = tf.getmembers()
+        file_members: List[tarfile.TarInfo] = []
+        seen_names: set[str] = set()
+        total = 0
         for m in members:
             if m.isdir():
                 continue
@@ -194,44 +232,67 @@ def fetch(manifest_path: Path, dest: Path, *,
                 raise ShareError(
                     f"refusing non-regular archive member {m.name!r} "
                     f"({'symlink' if m.issym() or m.islnk() else 'special'})")
+            if m.size < 0:
+                raise ShareError(f"refusing member {m.name!r} with negative size {m.size}")
             total += m.size
             if total > max_expanded:
                 raise ShareError(
                     f"archive expands past {max_expanded} bytes — refusing. A "
                     f"small download that expands without bound fills the disk "
                     f"long before anyone reads a log line")
-            target = safe_member_path(dest, m.name)
-            src = tf.extractfile(m)
-            if src is None:
-                raise ShareError(f"cannot read member {m.name!r}")
-            atomic_write(target, src.read())
-            written.append(m.name)
+            # Validate containment against dest BEFORE creating dest or writing a byte.
+            safe_member_path(dest, m.name)
+            if m.name in seen_names:
+                raise VerificationFailedError(
+                    f"archive contains duplicate member {m.name!r} — refusing")
+            seen_names.add(m.name)
+            file_members.append(m)
 
-    missing = sorted(set(manifest.files) - set(written))
-    extra = sorted(set(written) - set(manifest.files))
-    if missing or extra:
-        raise VerificationFailedError(
-            f"archive contents disagree with the manifest "
-            f"(missing={missing[:5]}, unexpected={extra[:5]}). The digest "
-            f"matched, so this is a manifest that describes a DIFFERENT set of "
-            f"files to the one it names — worse than corruption, because every "
-            f"integrity check passes")
-
-    result: Dict[str, Any] = {"name": manifest.name, "files": len(written),
-                              "sealed": manifest.sealed, "verified": True,
-                              "seal": None}
-    if manifest.sealed or expect_key is not None:
-        try:
-            import awseal
-        except ImportError as exc:
-            raise ShareError(
-                "this bundle is sealed but `awseal` is not installed, so its "
-                "provenance cannot be checked. Reporting it as fetched-and-fine "
-                "would discard the property it was published with"
-            ) from exc
-        result["seal"] = awseal.verify(dest, expect_key=expect_key)
-        if not result["seal"]["ok"]:
+        missing = sorted(set(manifest.files) - seen_names)
+        extra = sorted(seen_names - set(manifest.files))
+        if missing or extra:
             raise VerificationFailedError(
-                f"bundle unpacked but its SEAL failed: {result['seal']}. The "
-                f"bytes arrived intact and are not from who you expected")
-    return result
+                f"archive contents disagree with the manifest "
+                f"(missing={missing[:5]}, unexpected={extra[:5]}). The digest "
+                f"matched, so this is a manifest that describes a DIFFERENT set of "
+                f"files to the one it names — worse than corruption, because every "
+                f"integrity check passes")
+
+        seal_result: Optional[Dict[str, Any]] = None
+        if need_seal:
+            # Unpack into a sibling staging dir, verify the seal there, and only
+            # land verified bytes into `dest` once provenance checks out.
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            stage = Path(tempfile.mkdtemp(dir=str(dest.parent), prefix=".awshare-stage-"))
+            try:
+                staged_pairs: List[tuple[Path, Path]] = []
+                for m in file_members:
+                    stage_target = safe_member_path(stage, m.name)
+                    src = tf.extractfile(m)
+                    if src is None:
+                        raise ShareError(f"cannot read member {m.name!r}")
+                    atomic_write(stage_target, src.read())
+                    staged_pairs.append((stage_target, safe_member_path(dest, m.name)))
+                seal_result = awseal_mod.verify(stage, expect_key=expect_key)
+                if not seal_result["ok"]:
+                    raise VerificationFailedError(
+                        f"bundle failed its SEAL before landing: {seal_result}. The "
+                        f"bytes arrived intact and are not from who you expected")
+                dest.mkdir(parents=True, exist_ok=True)
+                for st_file, final_target in staged_pairs:
+                    final_target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(st_file, final_target)
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+        else:
+            dest.mkdir(parents=True, exist_ok=True)
+            for m in file_members:
+                target = safe_member_path(dest, m.name)
+                src = tf.extractfile(m)
+                if src is None:
+                    raise ShareError(f"cannot read member {m.name!r}")
+                atomic_write(target, src.read())
+
+    return {"name": manifest.name, "files": len(file_members),
+            "sealed": manifest.sealed, "verified": True,
+            "seal": seal_result}

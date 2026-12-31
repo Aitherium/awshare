@@ -15,6 +15,7 @@ Composes four Aither World bricks cleanly:
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -25,14 +26,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
 from .store import ShareError, VerificationFailedError
 
 MAGIC = b"AWENC1"
 NONCE_LEN = 12
 KEY_LEN = 32
 DEFAULT_VAULT_URL = "https://artifact.aitherium.com"
+
+
+def _require_aesgcm():
+    """Import AESGCM lazily so `import awshare` remains strictly stdlib-only."""
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
+    except ImportError as exc:
+        raise ShareError(
+            "encrypted artifacts require the `cryptography` package "
+            "(pip install 'awshare[encrypted]')"
+        ) from exc
+    return AESGCM
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -88,6 +99,7 @@ def encrypt_artifact(
     """
     if not isinstance(payload, (bytes, bytearray)):
         raise ShareError("payload must be bytes")
+    aesgcm_cls = _require_aesgcm()
     raw = bytes(payload)
     key_bytes = key if key is not None else os.urandom(KEY_LEN)
     if len(key_bytes) != KEY_LEN:
@@ -125,7 +137,7 @@ def encrypt_artifact(
     }
     inner_bytes = json.dumps(inner, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     nonce = os.urandom(NONCE_LEN)
-    ct = AESGCM(key_bytes).encrypt(nonce, inner_bytes, MAGIC)
+    ct = aesgcm_cls(key_bytes).encrypt(nonce, inner_bytes, MAGIC)
     wire = MAGIC + nonce + ct
     artifact_id = hashlib.sha256(wire).hexdigest()
     return EncryptedEnvelope(
@@ -137,13 +149,59 @@ def encrypt_artifact(
     )
 
 
+def _verify_embedded_seal(
+    seal_doc: Any,
+    filename: str,
+    raw: bytes,
+    *,
+    expect_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify an embedded awseal document over `raw` fail-closed."""
+    if not isinstance(seal_doc, dict):
+        raise VerificationFailedError("artifact carries no valid embedded seal")
+    try:
+        import awseal  # noqa: PLC0415
+    except ImportError as exc:
+        raise ShareError(
+            "verifying an embedded seal requires the `awseal` package"
+        ) from exc
+    import tempfile  # noqa: PLC0415
+
+    safe_name = Path(filename).name or "artifact.bin"
+    with tempfile.TemporaryDirectory(prefix="awshare-enc-seal-") as td:
+        td_p = Path(td)
+        (td_p / safe_name).write_bytes(raw)
+        seal_name = getattr(awseal, "SEAL_NAME", "awseal.json")
+        (td_p / seal_name).write_text(
+            json.dumps(seal_doc, sort_keys=True), encoding="utf-8"
+        )
+        try:
+            verdict = awseal.verify(td_p, expect_key=expect_key)
+        except Exception as exc:  # noqa: BLE001
+            raise VerificationFailedError(
+                f"embedded seal verification failed: {type(exc).__name__}: {exc}"
+            ) from exc
+    if not verdict.get("ok"):
+        raise VerificationFailedError(
+            f"embedded seal failed verification: {verdict}"
+        )
+    return verdict
+
+
 def decrypt_artifact(
     ciphertext: bytes,
     key_b64url: str,
     *,
     expected_artifact_id: Optional[str] = None,
+    expect_key: Optional[str] = None,
+    verify_seal: bool = False,
 ) -> DecryptedArtifact:
-    """Verify ciphertext digest, decrypt ``AWENC1`` envelope, and validate plaintext digest."""
+    """Verify ciphertext digest, decrypt ``AWENC1`` envelope, and validate plaintext digest.
+
+    When ``expect_key`` is provided or ``verify_seal=True``, verifies the embedded
+    ``awseal`` signature fail-closed (refusing unsealed artifacts or wrong signers).
+    """
+    aesgcm_cls = _require_aesgcm()
     if not ciphertext.startswith(MAGIC) or len(ciphertext) < len(MAGIC) + NONCE_LEN + 16:
         raise VerificationFailedError("not a valid AWENC1 encrypted artifact")
     actual_id = hashlib.sha256(ciphertext).hexdigest()
@@ -151,15 +209,20 @@ def decrypt_artifact(
         raise VerificationFailedError(
             f"ciphertext digest mismatch: expected {expected_artifact_id}, got {actual_id}"
         )
-    key_bytes = _b64url_decode(key_b64url.strip())
+    try:
+        key_bytes = _b64url_decode(key_b64url.strip())
+    except Exception as exc:
+        raise VerificationFailedError("invalid decryption key encoding") from exc
     if len(key_bytes) != KEY_LEN:
         raise VerificationFailedError("invalid decryption key length")
     nonce = ciphertext[len(MAGIC) : len(MAGIC) + NONCE_LEN]
     body = ciphertext[len(MAGIC) + NONCE_LEN :]
     try:
-        inner_bytes = AESGCM(key_bytes).decrypt(nonce, body, MAGIC)
+        inner_bytes = aesgcm_cls(key_bytes).decrypt(nonce, body, MAGIC)
     except Exception as exc:
-        raise VerificationFailedError("AES-256-GCM decryption failed (wrong key or tampered ciphertext)") from exc
+        raise VerificationFailedError(
+            "AES-256-GCM decryption failed (wrong key or tampered ciphertext)"
+        ) from exc
 
     doc = json.loads(inner_bytes.decode("utf-8"))
     raw = base64.b64decode(doc["payload_b64"])
@@ -168,13 +231,23 @@ def decrypt_artifact(
     if expected_plain and actual_plain != expected_plain:
         raise VerificationFailedError("inner plaintext sha256 mismatch")
 
+    filename = str(doc.get("filename") or "artifact.bin")
+    is_sealed = bool(doc.get("sealed"))
+    seal_doc = doc.get("seal")
+    if expect_key is not None or verify_seal:
+        if not is_sealed or not seal_doc:
+            raise VerificationFailedError(
+                "artifact is unsealed; refusing because seal verification was requested"
+            )
+        _verify_embedded_seal(seal_doc, filename, raw, expect_key=expect_key)
+
     return DecryptedArtifact(
-        filename=str(doc.get("filename") or "artifact.bin"),
+        filename=filename,
         mime=str(doc.get("mime") or "application/octet-stream"),
         payload=raw,
         created_at=str(doc.get("created_at") or ""),
-        sealed=bool(doc.get("sealed")),
-        seal=doc.get("seal"),
+        sealed=is_sealed,
+        seal=seal_doc,
         meta=dict(doc.get("meta") or {}),
         plaintext_sha256=actual_plain,
     )
@@ -195,8 +268,7 @@ def record_awdit_receipt(
         import awdit
     except ImportError as exc:
         raise ShareError("awdit package is required for audit receipts") from exc
-    record: Dict[str, Any] = {
-        "event": "artifact.encrypted.publish",
+    fields: Dict[str, Any] = {
         "artifact_id": envelope.artifact_id,
         "ciphertext_sha256": envelope.artifact_id,
         "ciphertext_bytes": len(envelope.ciphertext),
@@ -204,8 +276,8 @@ def record_awdit_receipt(
         "vault": vault_url.rstrip("/"),
     }
     if subject_id:
-        record["subject_id"] = subject_id
-    return awdit.append(audit_log_path, record)
+        fields["subject_id"] = subject_id
+    return awdit.append(audit_log_path, "artifact.encrypted.publish", **fields)
 
 
 def publish_governed_encrypted(
@@ -357,43 +429,75 @@ def restore_from_encrypted(
     dest_dir: Path,
     *,
     expected_artifact_id: Optional[str] = None,
+    expect_key: Optional[str] = None,
+    verify_seal: bool = False,
+    max_expanded: int = 32 * 1024 * 1024 * 1024,
 ) -> DecryptedArtifact:
     """Decrypt an ``AWENC1`` snapshot archive and atomically swap it into ``dest_dir``.
 
     Preserves awrecover's atomic swap guarantee: stages + unpacks into a sibling
-    temp directory first, moves any existing ``dest_dir`` aside to ``.prev``
-    rather than deleting it, then atomically renames the verified tree into place.
+    temp directory first, refuses non-regular archive members and zip bombs,
+    moves any existing ``dest_dir`` aside to ``.prev`` rather than deleting it,
+    then atomically renames the verified tree into place (rolling back ``.prev``
+    if the final rename fails).
     """
     import io
     import shutil
     import tarfile
     import tempfile
 
-    from .store import safe_member_path
+    from .store import atomic_write, safe_member_path
 
-    dec = decrypt_artifact(ciphertext, key_b64url, expected_artifact_id=expected_artifact_id)
+    dec = decrypt_artifact(
+        ciphertext,
+        key_b64url,
+        expected_artifact_id=expected_artifact_id,
+        expect_key=expect_key,
+        verify_seal=verify_seal,
+    )
     dest = Path(dest_dir)
     dest.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{dest.name}.stage-", dir=str(dest.parent)))
+    backup: Optional[Path] = None
+    moved_dest = False
     try:
         with tarfile.open(fileobj=io.BytesIO(dec.payload), mode="r:gz") as tf:
-            for member in tf.getmembers():
-                if not member.isfile():
+            members = tf.getmembers()
+            total = 0
+            regular: list[tarfile.TarInfo] = []
+            for member in members:
+                if member.isdir():
                     continue
+                if not member.isfile():
+                    raise ShareError(
+                        f"refusing non-regular archive member {member.name!r} "
+                        f"({'symlink' if member.issym() or member.islnk() else 'special'})"
+                    )
+                if member.size < 0:
+                    raise ShareError(f"refusing negative member size for {member.name!r}")
+                total += member.size
+                if total > max_expanded:
+                    raise ShareError(f"archive expands past {max_expanded} bytes — refusing")
+                safe_member_path(stage, member.name)
+                regular.append(member)
+            for member in regular:
                 target = safe_member_path(stage, member.name)
-                target.parent.mkdir(parents=True, exist_ok=True)
                 src_f = tf.extractfile(member)
-                if src_f is not None:
-                    target.write_bytes(src_f.read())
-        backup = None
+                if src_f is None:
+                    raise ShareError(f"cannot read member {member.name!r}")
+                atomic_write(target, src_f.read())
         if dest.exists():
             backup = dest.with_name(f"{dest.name}.prev")
             if backup.exists():
                 shutil.rmtree(backup)
             dest.rename(backup)
+            moved_dest = True
         stage.rename(dest)
     except Exception:
         shutil.rmtree(stage, ignore_errors=True)
+        if moved_dest and backup is not None and backup.exists() and not dest.exists():
+            with contextlib.suppress(OSError):
+                backup.rename(dest)
         raise
     return dec
 

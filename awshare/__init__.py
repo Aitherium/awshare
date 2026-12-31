@@ -56,16 +56,6 @@ from .chunk import (
 # and silently shadowing one with the other would hand a caller the wrong parser
 # for their document -- so the chunk one is exported under a name that says which.
 from .chunk import load_manifest as load_chunk_manifest
-from .store import (
-    ShareError,
-    already_have,
-    atomic_write,
-    digest_bytes,
-    digest_file,
-    fetch_verified,
-    safe_member_path,
-)
-
 from .dedupe import (
     TREE_MANIFEST_SUFFIX,
     ObjectStore,
@@ -75,10 +65,8 @@ from .dedupe import (
     restore_tree,
     snapshot_tree,
 )
-from .remote_store import RemoteObjectStore
 from .encrypted import (
     DEFAULT_VAULT_URL,
-    MAGIC as ENCRYPTED_MAGIC,
     DecryptedArtifact,
     EncryptedEnvelope,
     decrypt_artifact,
@@ -88,6 +76,18 @@ from .encrypted import (
     restore_from_encrypted,
     snapshot_and_publish_encrypted,
     upload_encrypted,
+)
+from .encrypted import MAGIC as ENCRYPTED_MAGIC
+from .remote_store import RemoteObjectStore
+from .store import (
+    ShareError,
+    VerificationFailedError,
+    already_have,
+    atomic_write,
+    digest_bytes,
+    digest_file,
+    fetch_verified,
+    safe_member_path,
 )
 
 __version__ = "0.2.3"
@@ -121,6 +121,7 @@ __all__ = [
     "MANIFEST_VERSION",
     "Manifest",
     "ShareError",
+    "VerificationFailedError",
     "already_have",
     "atomic_write",
     "digest_bytes",

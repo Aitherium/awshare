@@ -33,6 +33,8 @@ exist once.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterator, List, Optional
@@ -105,15 +107,27 @@ class ChunkManifest:
         travels separately from the parts, and a truncated or hand-edited one is
         exactly the failure this module exists to make impossible.
         """
+        if (not isinstance(self.name, str) or not self.name or "/" in self.name
+                or "\\" in self.name or "\x00" in self.name
+                or self.name in (".", "..") or self.name.startswith(".")):
+            raise ShareError(f"unsafe chunk manifest name: {self.name!r}")
+        if isinstance(self.total_bytes, bool) or self.total_bytes <= 0:
+            raise ShareError(f"{self.name}: invalid total_bytes {self.total_bytes!r}")
+        if isinstance(self.part_size, bool) or self.part_size <= 0:
+            raise ShareError(f"{self.name}: invalid part_size {self.part_size!r}")
         expected = 0
         for i, p in enumerate(self.parts):
-            if p.index != i:
+            if (not isinstance(p.name, str) or not p.name or "/" in p.name
+                    or "\\" in p.name or "\x00" in p.name
+                    or p.name in (".", "..") or p.name.startswith(".")):
+                raise ShareError(f"{self.name}: unsafe part name {p.name!r}")
+            if isinstance(p.index, bool) or p.index != i:
                 raise ShareError(f"{self.name}: part {p.name} is out of order")
-            if p.offset != expected:
+            if isinstance(p.offset, bool) or p.offset != expected:
                 raise ShareError(
                     f"{self.name}: part {p.name} starts at {p.offset}, "
                     f"expected {expected} — the parts do not tile the file")
-            if p.size <= 0:
+            if isinstance(p.size, bool) or p.size <= 0:
                 raise ShareError(f"{self.name}: part {p.name} has size {p.size}")
             expected += p.size
         if expected != self.total_bytes:
@@ -226,6 +240,7 @@ def iter_stitched(manifest: ChunkManifest, part_dir: Path,
     Streams. Never holds a part in memory — these are gigabytes, and a stitcher
     that buffers is one that works in a test and dies on the real artifact.
     """
+    manifest.validate()
     part_dir = Path(part_dir)
     for p in manifest.parts:
         src = part_dir / p.name
@@ -260,11 +275,14 @@ def stitch(manifest: ChunkManifest, part_dir: Path, dest: Path,
     """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".stitching")
+    fd, tmp_str = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.stitch-")
+    tmp = Path(tmp_str)
     try:
-        with open(tmp, "wb") as out:
+        with os.fdopen(fd, "wb") as out:
             for buf in iter_stitched(manifest, part_dir, verify_parts=verify_parts):
                 out.write(buf)
+            out.flush()
+            os.fsync(out.fileno())
         got = tmp.stat().st_size
         if got != manifest.total_bytes:
             raise VerificationFailedError(
@@ -275,10 +293,10 @@ def stitch(manifest: ChunkManifest, part_dir: Path, dest: Path,
             if actual != manifest.digest:
                 raise VerificationFailedError(
                     f"{manifest.name}: stitched digest {actual} != {manifest.digest}")
+        os.replace(tmp, dest)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    tmp.replace(dest)
     return dest
 
 
