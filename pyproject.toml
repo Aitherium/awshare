@@ -20,6 +20,7 @@ dependencies = []
 # "who published them". `publish --seal` and verifying a sealed bundle need it,
 # and both REFUSE rather than silently downgrading when it is absent.
 seal = ["awseal>=0.1.0"]
+encrypted = ["cryptography>=41"]
 dev = ["pytest>=7.0"]
 
 [project.scripts]

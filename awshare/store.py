@@ -149,21 +149,49 @@ def atomic_write(target: Path, data: bytes) -> Path:
 def fetch_verified(src: Path, dst: Path, expect_digest: str) -> Path:
     """Copy `src` to `dst` only if its bytes hash to `expect_digest`.
 
-    Verification happens BEFORE the file lands at its final name. Verifying
-    afterwards leaves a window in which a wrong artifact exists under the right
-    name, and something else may read it in that window — the reason the
-    internal spine materialises atomically rather than copy-then-check.
+    Verification happens BEFORE the file lands at its final name, in a single
+    streaming pass (no TOCTOU window between hashing and copying, and O(_CHUNK)
+    memory). Verifying afterwards leaves a window in which a wrong artifact
+    exists under the right name, and something else may read it in that window.
     """
-    if not expect_digest or len(expect_digest) != 64:
+    expect = (expect_digest or "").lower()
+    if len(expect) != 64 or any(c not in "0123456789abcdef" for c in expect):
         raise ShareError(
             f"expected a sha256 hex digest, got {expect_digest!r}. Fetching "
             f"without one is not 'unverified', it is unverifiABLE")
-    got = digest_file(src)
-    if got != expect_digest:
-        raise VerificationFailedError(
-            f"digest mismatch for {src.name}: expected {expect_digest[:16]}…, "
-            f"got {got[:16]}…. The bytes are not what the publisher described")
-    return atomic_write(dst, src.read_bytes())
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(dst.parent), prefix=".awshare-")
+    h = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "wb") as out_fh:
+            try:
+                with src.open("rb") as in_fh:
+                    while True:
+                        b = in_fh.read(_CHUNK)
+                        if not b:
+                            break
+                        h.update(b)
+                        out_fh.write(b)
+            except OSError as exc:
+                raise ShareError(f"cannot read {src}: {exc}") from exc
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        got = h.hexdigest()
+        if got != expect:
+            raise VerificationFailedError(
+                f"digest mismatch for {src.name}: expected {expect[:16]}…, "
+                f"got {got[:16]}…. The bytes are not what the publisher described")
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError as cleanup_exc:
+            warnings.warn(
+                f"could not remove partial file {tmp} ({cleanup_exc}); a "
+                f"fragment may remain beside the real artifacts",
+                RuntimeWarning, stacklevel=2)
+        raise
+    return dst
 
 
 def already_have(path: Path, expect_digest: str) -> bool:
